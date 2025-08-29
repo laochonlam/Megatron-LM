@@ -828,13 +828,28 @@ def initialize_model_parallel(
         )
         if rank in ranks:
             _TENSOR_AND_EXPERT_PARALLEL_GROUP = group
+    # Lam: We do a global barrier first to instantiate the global nccl group.
+    torch.distributed.barrier()
 
+    # Lam: We set this NCCL_COMM_CUSTOM to 1 so that cccl can build specific number 
+    # of channels (16) for all to all traffic. This EP group has all to all only.
+    os.environ['NCCL_COMM_CUSTOM'] = '1'
+    # os.environ['NCCL_ALLTOALL_CUSTOM'] = '1'
+    # os.environ['NCCL_MIN_NCHANNELS'] = '16'
+    # os.environ['NCCL_MAX_NCHANNELS'] = '16'
     for ranks in generator_wrapper('ep', independent_ep=True):
         group = torch.distributed.new_group(
             ranks, pg_options=get_nccl_options('exp', nccl_comm_cfgs)
         )
         if rank in ranks:
             _EXPERT_MODEL_PARALLEL_GROUP = group
+            # Lam: We do an all_to_all_single with a fake tensor to
+            # make sure the ep group is initialized.
+            torch.distributed.barrier(group=group)
+    del os.environ['NCCL_COMM_CUSTOM']
+    # del os.environ['NCCL_ALLTOALL_CUSTOM']
+    # del os.environ['NCCL_MIN_NCHANNELS']
+    # del os.environ['NCCL_MAX_NCHANNELS']
 
     for ranks in generator_wrapper('dp', independent_ep=True):
         group = torch.distributed.new_group(
@@ -860,6 +875,284 @@ def initialize_model_parallel(
         if rank in ranks:
             _DATA_MODULO_EXPERT_PARALLEL_GROUP_WITH_CP = group
             _DATA_MODULO_EXPERT_PARALLEL_GROUP_WITH_CP_GLOO = group_gloo
+
+    # Lam: Print all parallel groups information
+    if rank == 0:
+        # Lam: Print all parallel groups information
+        print("\n" + "="*80)
+        print("PARALLEL GROUPS INFORMATION")
+        print("="*80)
+        
+        # Data parallel groups
+        print(f"\nDATA PARALLEL GROUPS:")
+        print(f"  Data Parallel Size: {data_parallel_size}")
+        print(f"  Expert Model Parallel Size: {expert_model_parallel_size}")
+        print(f"  Data Modulo Expert Parallel Size: {data_parallel_size // expert_model_parallel_size}")
+        
+        # Model parallel groups
+        print(f"\nMODEL PARALLEL GROUPS:")
+        print(f"  Tensor Model Parallel Size: {tensor_model_parallel_size}")
+        print(f"  Pipeline Model Parallel Size: {pipeline_model_parallel_size}")
+        print(f"  Context Parallel Size: {context_parallel_size}")
+        print(f"  Total Model Size: {total_model_size}")
+        
+        # Expert parallel groups
+        print(f"\nEXPERT PARALLEL GROUPS:")
+        print(f"  Expert Model Parallel Size: {expert_model_parallel_size}")
+        print(f"  Number of Experts: {8}")  # Assuming 8 experts from the log
+        
+        # World size breakdown
+        print(f"\nWORLD SIZE BREAKDOWN:")
+        print(f"  Total World Size: {world_size}")
+        print(f"  Encoder World Size: {encoder_world_size}")
+        print(f"  Decoder World Size: {decoder_world_size}")
+        print(f"  Verification: {encoder_world_size} + {decoder_world_size} = {encoder_world_size + decoder_world_size}")
+        
+        # Print actual group members and group objects
+        print(f"\nACTUAL GROUP MEMBERS AND GROUP OBJECTS:")
+        
+        # Data parallel groups
+        print(f"\n  Data Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('dp')):
+            print(f"    DP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's data parallel group object
+        if rank in [r for ranks in generator_wrapper('dp') for r in ranks]:
+            try:
+                dp_group = get_data_parallel_group(with_context_parallel=False)
+                print(f"    Current rank's DP Group object: {dp_group}")
+            except:
+                print(f"    Current rank's DP Group object: Not initialized")
+        
+        # Data parallel groups with context parallel
+        print(f"\n  Data Parallel Groups (with CP):")
+        for i, ranks in enumerate(generator_wrapper('dp-cp')):
+            print(f"    DP-CP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's data parallel group with CP object
+        if rank in [r for ranks in generator_wrapper('dp-cp') for r in ranks]:
+            try:
+                dp_cp_group = get_data_parallel_group(with_context_parallel=True)
+                print(f"    Current rank's DP-CP Group object: {dp_cp_group}")
+            except:
+                print(f"    Current rank's DP-CP Group object: Not initialized")
+        
+        # Context parallel groups
+        print(f"\n  Context Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('cp')):
+            print(f"    CP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's context parallel group object
+        if rank in [r for ranks in generator_wrapper('cp') for r in ranks]:
+            try:
+                cp_group = get_context_parallel_group(check_initialized=False)
+                print(f"    Current rank's CP Group object: {cp_group}")
+            except:
+                print(f"    Current rank's CP Group object: Not initialized")
+        
+        # Model parallel groups
+        print(f"\n  Model Parallel Groups (TP-PP):")
+        for i, ranks in enumerate(generator_wrapper('tp-pp')):
+            print(f"    MP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's model parallel group object
+        if rank in [r for ranks in generator_wrapper('tp-pp') for r in ranks]:
+            try:
+                mp_group = get_model_parallel_group(with_expert_parallel=False)
+                print(f"    Current rank's MP Group object: {mp_group}")
+            except:
+                print(f"    Current rank's MP Group object: Not initialized")
+        
+        # Model parallel groups with expert parallel
+        print(f"\n  Model Parallel Groups (TP-EP-PP):")
+        for i, ranks in enumerate(generator_wrapper('tp-ep-pp', independent_ep=True)):
+            print(f"    MP-EP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's model parallel group with expert parallel object
+        if rank in [r for ranks in generator_wrapper('tp-ep-pp', independent_ep=True) for r in ranks]:
+            try:
+                mp_ep_group = get_model_parallel_group(with_expert_parallel=True)
+                print(f"    Current rank's MP-EP Group object: {mp_ep_group}")
+            except:
+                print(f"    Current rank's MP-EP Group object: Not initialized")
+        
+        # Tensor model parallel groups
+        print(f"\n  Tensor Model Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('tp')):
+            print(f"    TP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's tensor model parallel group object
+        if rank in [r for ranks in generator_wrapper('tp') for r in ranks]:
+            try:
+                tp_group = get_tensor_model_parallel_group(check_initialized=False)
+                print(f"    Current rank's TP Group object: {tp_group}")
+            except:
+                print(f"    Current rank's TP Group object: Not initialized")
+        
+        # Pipeline model parallel groups
+        print(f"\n  Pipeline Model Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('pp')):
+            print(f"    PP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's pipeline model parallel group object
+        if rank in [r for ranks in generator_wrapper('pp') for r in ranks]:
+            try:
+                pp_group = get_pipeline_model_parallel_group()
+                print(f"    Current rank's PP Group object: {pp_group}")
+            except:
+                print(f"    Current rank's PP Group object: Not initialized")
+        
+        # Tensor + data parallel groups
+        print(f"\n  Tensor + Data Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('tp-dp')):
+            print(f"    TP-DP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's tensor + data parallel group object
+        if rank in [r for ranks in generator_wrapper('tp-dp') for r in ranks]:
+            try:
+                tp_dp_group = get_tensor_and_data_parallel_group(with_context_parallel=False)
+                print(f"    Current rank's TP-DP Group object: {tp_dp_group}")
+            except:
+                print(f"    Current rank's TP-DP Group object: Not initialized")
+        
+        # Tensor + data parallel groups with CP
+        print(f"\n  Tensor + Data Parallel Groups (with CP):")
+        for i, ranks in enumerate(generator_wrapper('tp-dp-cp')):
+            print(f"    TP-DP-CP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's tensor + data parallel group with CP object
+        if rank in [r for ranks in generator_wrapper('tp-dp-cp') for r in ranks]:
+            try:
+                tp_dp_cp_group = get_tensor_and_data_parallel_group(with_context_parallel=True)
+                print(f"    Current rank's TP-DP-CP Group object: {tp_dp_cp_group}")
+            except:
+                print(f"    Current rank's TP-DP-CP Group object: Not initialized")
+        
+        # Tensor + context parallel groups
+        print(f"\n  Tensor + Context Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('tp-cp')):
+            print(f"    TP-CP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's tensor + context parallel group object
+        if rank in [r for ranks in generator_wrapper('tp-cp') for r in ranks]:
+            try:
+                tp_cp_group = get_tensor_and_context_parallel_group()
+                print(f"    Current rank's TP-CP Group object: {tp_cp_group}")
+            except:
+                print(f"    Current rank's TP-CP Group object: Not initialized")
+        
+        # Expert parallel groups
+        print(f"\n  Expert Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('ep', independent_ep=True)):
+            print(f"    EP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's expert parallel group object
+        if rank in [r for ranks in generator_wrapper('ep', independent_ep=True) for r in ranks]:
+            try:
+                ep_group = get_expert_model_parallel_group()
+                print(f"    Current rank's EP Group object: {ep_group}")
+            except:
+                print(f"    Current rank's EP Group object: Not initialized")
+        
+        # Tensor + expert parallel groups
+        print(f"\n  Tensor + Expert Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('tp-ep', independent_ep=True)):
+            print(f"    TP-EP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's tensor + expert parallel group object
+        if rank in [r for ranks in generator_wrapper('tp-ep', independent_ep=True) for r in ranks]:
+            try:
+                tp_ep_group = get_tensor_and_expert_parallel_group()
+                print(f"    Current rank's TP-EP Group object: {tp_ep_group}")
+            except:
+                print(f"    Current rank's TP-EP Group object: Not initialized")
+        
+        # Data modulo expert parallel groups
+        print(f"\n  Data Modulo Expert Parallel Groups:")
+        for i, ranks in enumerate(generator_wrapper('dp', independent_ep=True)):
+            print(f"    DP Modulo EP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's data modulo expert parallel group object
+        if rank in [r for ranks in generator_wrapper('dp', independent_ep=True) for r in ranks]:
+            try:
+                dp_mod_ep_group = get_data_modulo_expert_parallel_group(with_context_parallel=False)
+                print(f"    Current rank's DP Modulo EP Group object: {dp_mod_ep_group}")
+            except:
+                print(f"    Current rank's DP Modulo EP Group object: Not initialized")
+        
+        # Data modulo expert parallel groups with CP
+        print(f"\n  Data Modulo Expert Parallel Groups (with CP):")
+        for i, ranks in enumerate(generator_wrapper('dp-cp', independent_ep=True)):
+            print(f"    DP Modulo EP-CP Group {i}: {ranks} (size: {len(ranks)})")
+        # Current rank's data modulo expert parallel group with CP object
+        if rank in [r for ranks in generator_wrapper('dp-cp', independent_ep=True) for r in ranks]:
+            try:
+                dp_mod_ep_cp_group = get_data_modulo_expert_parallel_group(with_context_parallel=True)
+                print(f"    Current rank's DP Modulo EP-CP Group object: {dp_mod_ep_cp_group}")
+            except:
+                print(f"    Current rank's DP Modulo EP-CP Group object: Not initialized")
+        
+        # Additional important group objects for distributed debugging
+        print(f"\nADDITIONAL GROUP OBJECTS FOR DISTRIBUTED DEBUGGING:")
+        
+        # Embedding and position embedding groups
+        try:
+            embedding_group = get_embedding_group()
+            print(f"  Embedding Group object: {embedding_group}")
+        except:
+            print(f"  Embedding Group object: Not initialized")
+            
+        try:
+            pos_embedding_group = get_position_embedding_group()
+            print(f"  Position Embedding Group object: {pos_embedding_group}")
+        except:
+            print(f"  Position Embedding Group object: Not initialized")
+        
+        # Gloo groups for CPU communication
+        try:
+            dp_gloo_group = get_data_parallel_group_gloo(with_context_parallel=False)
+            print(f"  Data Parallel Gloo Group object: {dp_gloo_group}")
+        except:
+            print(f"  Data Parallel Gloo Group object: Not initialized")
+            
+        try:
+            dp_cp_gloo_group = get_data_parallel_group_gloo(with_context_parallel=True)
+            print(f"  Data Parallel Gloo Group (with CP) object: {dp_cp_gloo_group}")
+        except:
+            print(f"  Data Parallel Gloo Group (with CP) object: Not initialized")
+            
+        try:
+            dp_mod_ep_gloo_group = get_data_modulo_expert_parallel_group_gloo(with_context_parallel=False)
+            print(f"  Data Modulo Expert Parallel Gloo Group object: {dp_mod_ep_gloo_group}")
+        except:
+            print(f"  Data Modulo Expert Parallel Gloo Group object: Not initialized")
+            
+        try:
+            dp_mod_ep_cp_gloo_group = get_data_modulo_expert_parallel_group_gloo(with_context_parallel=True)
+            print(f"  Data Modulo Expert Parallel Gloo Group (with CP) object: {dp_mod_ep_cp_gloo_group}")
+        except:
+            print(f"  Data Modulo Expert Parallel Gloo Group (with CP) object: Not initialized")
+        
+        # Summary section for easy reference during distributed debugging
+        print(f"\nSUMMARY FOR DISTRIBUTED C10D DEBUGGING:")
+        print(f"  Use these group objects in your distributed code to verify groups match:")
+        current_groups = []
+        try:
+            dp_group = get_data_parallel_group(with_context_parallel=False)
+            current_groups.append(f"DP: {dp_group}")
+        except: pass
+        try:
+            tp_group = get_tensor_model_parallel_group(check_initialized=False)
+            current_groups.append(f"TP: {tp_group}")
+        except: pass
+        try:
+            pp_group = get_pipeline_model_parallel_group()
+            current_groups.append(f"PP: {pp_group}")
+        except: pass
+        try:
+            cp_group = get_context_parallel_group(check_initialized=False)
+            current_groups.append(f"CP: {cp_group}")
+        except: pass
+        try:
+            ep_group = get_expert_model_parallel_group()
+            current_groups.append(f"EP: {ep_group}")
+        except: pass
+        
+        if current_groups:
+            print(f"  Current rank's active groups: {', '.join(current_groups)}")
+        else:
+            print(f"  Current rank's active groups: None initialized yet")
+        
+        print("="*80)
+        print("END OF PARALLEL GROUPS INFORMATION")
+        print("="*80 + "\n")
 
     # Initialize global memory buffer
     # This isn't really "parallel state" but there isn't another good place to

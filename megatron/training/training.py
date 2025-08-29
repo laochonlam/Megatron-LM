@@ -1201,7 +1201,13 @@ def train(forward_step_func, model, optimizer, opt_param_scheduler,
         with_stack=True)
         prof.start()
 
+    # Lam: We capture 1 iteration for replay and debugging.
+    CAPTURE_ITER = 100
     while iteration < args.train_iters:
+        if iteration == CAPTURE_ITER:
+            torch.distributed.set_enable_dump(True)
+            print(f"start recording iteration {iteration}")
+
         if args.profile and torch.distributed.get_rank() in args.profile_ranks:
             if args.use_pytorch_profiler:
                 prof.step()
@@ -1423,6 +1429,10 @@ def train(forward_step_func, model, optimizer, opt_param_scheduler,
             if args.manual_gc_interval != 0 and iteration % args.manual_gc_interval == 0:
                 gc.collect()
 
+        if iteration == CAPTURE_ITER + 1:
+            torch.distributed.set_enable_dump(False)
+            print(f"finish recording, exiting")
+            sys.exit()
     one_logger_utils.track_e2e_metrics()
 
     # Flush TensorBoard, WandB writers and one-logger
